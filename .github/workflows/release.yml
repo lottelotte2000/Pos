@@ -43,59 +43,61 @@ jobs:
       - name: Typecheck
         run: npx tsc -p tsconfig.app.json --noEmit
 
-      - name: Build installer and upload to GitHub Releases (draft)
-        run: npm run release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # build อย่างเดียว (ไม่ให้ electron-builder อัปเอง) แล้วอัปเองในขั้นถัดไป — เพื่อปล่อยได้ 2 ที่:
+      #  1) lottelotte2000/pos-releases (public) = ที่โปรแกรมลูกค้าตั้งแต่ v1.2.14 ขึ้นไปใช้หาอัปเดต
+      #  2) repo นี้ (Pos) = ให้เครื่องลูกค้าเวอร์ชันเก่า (≤ v1.2.13) ที่ยังหาอัปเดตจากที่นี่ข้ามมาได้
+      - name: Build installer
+        run: npm run build
 
-      # electron-builder ไม่ใส่คำอธิบาย release ให้ → ใส่ชื่อ + release notes จาก docs/release-notes/vX.Y.Z.md
-      # และตรวจว่ามีไฟล์ครบ 3 ไฟล์ (ตัวติดตั้ง, blockmap, latest.yml) — ขาด latest.yml แอปลูกค้าจะมองไม่เห็นอัปเดต
-      - name: Set release title, notes and verify assets
+      - name: Publish release (pos-releases + Pos)
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
+          POS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           PUBLISH: ${{ inputs.publish }}
         run: |
+          set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
           TAG="v${VERSION}"
           TITLE="POS System v${VERSION}"
           NOTES="docs/release-notes/v${VERSION}.md"
+          FILES=(dist_electron/latest.yml "dist_electron/POS-System-Setup-${VERSION}.exe" "dist_electron/POS-System-Setup-${VERSION}.exe.blockmap")
+          for f in "${FILES[@]}"; do
+            test -f "$f" || { echo "::error::build ไม่ได้ไฟล์ $f"; exit 1; }
+          done
+          grep -q "^version: ${VERSION}$" dist_electron/latest.yml || { echo "::error::latest.yml เวอร์ชันไม่ตรง"; exit 1; }
 
-          ID=$(gh api "repos/${REPO}/releases" --jq ".[] | select(.tag_name==\"${TAG}\") | .id" | head -n1)
-          if [ -z "$ID" ]; then
-            echo "::error::ไม่พบ release ${TAG}"
+          publish_to() {  # $1=repo  $2=token  $3=target_commitish
+            local REPO="$1" TARGET="$3"
+            export GH_TOKEN="$2"
+            echo "== ${REPO} =="
+            # ลบ release/draft ของ tag นี้ที่ค้างจากการรันครั้งก่อน (กันซ้ำ)
+            for OLD in $(gh api "repos/${REPO}/releases?per_page=50" --jq ".[] | select(.tag_name==\"${TAG}\" or (.draft and .name==\"${TITLE}\")) | .id"); do
+              echo "ลบ release เก่า id=${OLD}"; gh api -X DELETE "repos/${REPO}/releases/${OLD}"
+            done
+            local ARGS=(-f tag_name="${TAG}" -f name="${TITLE}" -f target_commitish="${TARGET}" -F draft=true)
+            if [ -f "$NOTES" ]; then ARGS+=(-F body=@"$NOTES"); else echo "::warning::ไม่พบ ${NOTES}"; fi
+            local ID
+            ID=$(gh api -X POST "repos/${REPO}/releases" "${ARGS[@]}" --jq '.id')
+            for f in "${FILES[@]}"; do
+              local NAME; NAME=$(basename "$f")
+              gh api -X POST "https://uploads.github.com/repos/${REPO}/releases/${ID}/assets?name=${NAME}" \
+                -H "Content-Type: application/octet-stream" --input "$f" --jq '"  อัปแล้ว: " + .name'
+            done
+            local N
+            N=$(gh api "repos/${REPO}/releases/${ID}/assets" --jq 'length')
+            [ "$N" = "3" ] || { echo "::error::${REPO} มีไฟล์ ${N}/3"; exit 1; }
+            if [ "$PUBLISH" = "true" ]; then
+              gh api -X PATCH "repos/${REPO}/releases/${ID}" -F draft=false --jq '"  ปล่อยแล้ว: " + .html_url'
+            else
+              echo "  เก็บเป็น Draft: ${REPO}"
+            fi
+          }
+
+          publish_to "${GITHUB_REPOSITORY}" "${POS_TOKEN}" "${GITHUB_SHA}"
+          if [ -z "${RELEASES_TOKEN}" ]; then
+            # ไม่มี token → ปล่อยใน Pos ได้ แต่แอป v1.2.14+ หาอัปเดตจาก pos-releases จะไม่เห็น → ให้ run เป็นสีแดงเตือน
+            echo "::error::ยังไม่ได้ตั้ง secret RELEASES_TOKEN — ปล่อยใน Pos แล้ว แต่ยังไม่ได้อัปขึ้น lottelotte2000/pos-releases (ดู RELEASE.md)"
             exit 1
           fi
-
-          # ลบ draft เก่าของเวอร์ชันเดียวกันที่ค้างจากการรันครั้งก่อน (กันมีซ้ำ)
-          for OLD in $(gh api "repos/${REPO}/releases" --jq ".[] | select(.draft and .name==\"${TITLE}\" and .id != ${ID}) | .id"); do
-            echo "ลบ draft ซ้ำ id=${OLD}"
-            gh api -X DELETE "repos/${REPO}/releases/${OLD}"
-          done
-
-          # ถ้า latest.yml ไม่ได้ถูกอัปขึ้น ให้อัปเอง
-          ASSETS=$(gh api "repos/${REPO}/releases/${ID}/assets" --jq '.[].name')
-          echo "ไฟล์ใน release:"; echo "$ASSETS"
-          if ! echo "$ASSETS" | grep -qx 'latest.yml'; then
-            echo "อัป latest.yml เพิ่ม"
-            gh api -X POST "https://uploads.github.com/repos/${REPO}/releases/${ID}/assets?name=latest.yml" \
-              -H "Content-Type: text/yaml" --input dist_electron/latest.yml --jq '.name'
-            ASSETS=$(gh api "repos/${REPO}/releases/${ID}/assets" --jq '.[].name')
-          fi
-          for f in latest.yml "POS-System-Setup-${VERSION}.exe" "POS-System-Setup-${VERSION}.exe.blockmap"; do
-            echo "$ASSETS" | grep -qxF "$f" || { echo "::error::ไฟล์ ${f} ไม่อยู่ใน release"; exit 1; }
-          done
-
-          # ระบุ tag_name ทุกครั้ง — ถ้าไม่ใส่ GitHub จะเปลี่ยนเป็น untagged-xxxx
-          ARGS=(-f tag_name="${TAG}" -f name="${TITLE}" -f target_commitish="${GITHUB_SHA}")
-          if [ -f "$NOTES" ]; then
-            ARGS+=(-F body=@"$NOTES")
-          else
-            echo "::warning::ไม่พบ ${NOTES} — release จะไม่มีคำอธิบาย"
-          fi
-          if [ "$PUBLISH" = "true" ]; then
-            ARGS+=(-F draft=false)
-          fi
-          gh api -X PATCH "repos/${REPO}/releases/${ID}" "${ARGS[@]}" \
-            --jq '"Release: " + .html_url + " tag=" + .tag_name + " draft=" + (.draft|tostring)'
+          publish_to lottelotte2000/pos-releases "${RELEASES_TOKEN}" main

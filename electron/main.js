@@ -679,7 +679,17 @@ autoUpdater.on('update-not-available', () => {
 
 autoUpdater.on('error', (err) => {
   if (isManualCheck) {
-    sendStatusToWindow('เกิดข้อผิดพลาดในการอัปเดต: ' + err.message);
+    // แสดงข้อความสั้นที่คนทั่วไปเข้าใจ (ข้อความดิบจาก electron-updater ยาวมาก มี header HTTP ทั้งก้อน)
+    console.error('Auto-updater error:', err);
+    const msg = String(err?.message || err);
+    let friendly = 'ตรวจสอบอัปเดตไม่สำเร็จ กรุณาลองใหม่ภายหลัง';
+    if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|net::ERR_/i.test(msg)) {
+      friendly = 'ตรวจสอบอัปเดตไม่สำเร็จ: เชื่อมต่ออินเทอร์เน็ตไม่ได้';
+    } else if (/\b404\b|\b403\b/.test(msg)) {
+      friendly = 'ตรวจสอบอัปเดตไม่สำเร็จ: ไม่พบไฟล์อัปเดตบนเซิร์ฟเวอร์ (กรุณาติดต่อผู้พัฒนา)';
+    }
+    sendStatusToWindow(friendly);
+    setTimeout(() => sendStatusToWindow(''), 8000);
     isManualCheck = false; // Reset flag
   } else {
     console.error('Auto-updater error:', err);
