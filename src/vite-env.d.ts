@@ -5,7 +5,7 @@ declare global {
     interface IElectronAPI {
         getAppVersion: () => Promise<string>;
         readData: () => Promise<AppData | null>;
-        writeData: (data: AppData) => Promise<{ success: boolean; error?: string }>;
+        writeData: (data: Partial<AppData>) => Promise<{ success: boolean; error?: string }>;
         getSetupStatus: () => Promise<{ isSetupComplete: boolean }>;
         completeSetup: (setupData: unknown) => Promise<{ success: boolean; error?: string }>;
         loginUser: (username: string, password: string) => Promise<{ success: boolean; user?: User; message?: string }>;
