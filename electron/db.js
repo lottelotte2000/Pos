@@ -208,5 +208,13 @@ export function quickCheck() {
   }
 }
 
+// ข้อมูลเบาๆ ที่ write-data ต้องใช้ (ไม่ต้องโหลดประวัติการขายทั้งหมดทุกครั้งที่บันทึก)
+export function countProducts() {
+  return db.prepare('SELECT COUNT(*) AS n FROM products').get().n;
+}
+export function getUsers() {
+  return db.prepare('SELECT * FROM users').all();
+}
+
 export function getDbFilePath() { return dbFilePath; }
 export function closeDb() { try { db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); } catch { /* ignore */ } }

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import fs from 'fs';
 import electronUpdater from 'electron-updater';
 import bcrypt from 'bcrypt';
-import { initDb, getAppData, saveAppData, importJson, backupTo, restoreFromDb, closeDb, quickCheck } from './db.js';
+import { initDb, getAppData, saveAppData, importJson, backupTo, restoreFromDb, closeDb, quickCheck, countProducts, getUsers } from './db.js';
 
 const { autoUpdater } = electronUpdater;
 const SALT_ROUNDS = 10;
@@ -395,11 +395,12 @@ ipcMain.handle('write-data', async (event, dataFromFrontend) => {
   if (dataReplaced) {
     return { success: false, error: 'ข้อมูลถูกกู้คืนแล้ว รอรีสตาร์ทโปรแกรม' };
   }
-  const currentData = readDataFile();
+  // หมายเหตุประสิทธิภาพ: หน้าจอส่งมาเฉพาะส่วนที่เปลี่ยน (เช่น ไม่ส่งประวัติการขายทั้งหมดทุกครั้ง)
+  // และที่นี่อ่านเฉพาะข้อมูลที่จำเป็น — ห้ามโหลดฐานข้อมูลทั้งก้อน ไม่งั้นยิ่งขายนานยิ่งช้า (โปรแกรมค้างตอนสแกน)
 
   // ตาข่ายนิรภัย: ถ้าการบันทึกครั้งนี้จะลบสินค้าเกินครึ่ง ให้สำรองข้อมูลไว้ก่อนเสมอ (กู้คืนได้ถ้าเป็นความผิดพลาด)
   if (Array.isArray(dataFromFrontend.products)) {
-    const before = currentData.products.length;
+    const before = countProducts();
     const after = dataFromFrontend.products.length;
     if (before >= 10 && after < before / 2) {
       try {
@@ -411,9 +412,10 @@ ipcMain.handle('write-data', async (event, dataFromFrontend) => {
     }
   }
 
-  // Protect admin user: Ensure 'admin' user from currentData is preserved if missing in frontend data
+  // Protect admin user: Ensure 'admin' user from the database is preserved if missing in frontend data
   if (dataFromFrontend.users) {
-    const adminUser = currentData.users.find(u => u.username.toLowerCase() === 'admin');
+    const currentUsers = getUsers();
+    const adminUser = currentUsers.find(u => u.username.toLowerCase() === 'admin');
     if (adminUser) {
       const frontendAdmin = dataFromFrontend.users.find(u => u.username.toLowerCase() === 'admin');
       if (!frontendAdmin) {
@@ -428,7 +430,7 @@ ipcMain.handle('write-data', async (event, dataFromFrontend) => {
 
     // Merge passwords back, because frontend doesn't have them
     dataFromFrontend.users = dataFromFrontend.users.map(feUser => {
-      const originalUser = currentData.users.find(u => u.id === feUser.id || u.username === feUser.username);
+      const originalUser = currentUsers.find(u => u.id === feUser.id || u.username === feUser.username);
       if (originalUser) {
         return { ...feUser, password: originalUser.password };
       }
@@ -438,11 +440,8 @@ ipcMain.handle('write-data', async (event, dataFromFrontend) => {
     });
   }
 
-  const updatedData = {
-    ...currentData,
-    ...dataFromFrontend
-  };
-  return writeDataFile(updatedData);
+  // บันทึกเฉพาะส่วนที่ส่งมา — ส่วนที่ไม่ได้ส่งมาจะไม่ถูกแตะ (saveAppData ข้ามคีย์ที่ไม่มี)
+  return writeDataFile(dataFromFrontend);
 });
 
 ipcMain.handle('login-user', async (event, { username, password }) => {

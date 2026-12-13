@@ -26,6 +26,9 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   const [users, setUsersState] = useState<User[]>([]);
   const [isDataLoaded, setIsDataLoaded] = useState<boolean>(false);
   const dataLoadedRef = useRef(false);
+  // สิ่งที่บันทึกลงฐานข้อมูลแล้วล่าสุด — ใช้เทียบหาเฉพาะส่วนที่เปลี่ยน จะได้ไม่ต้องส่งประวัติการขายทั้งหมดทุกครั้ง
+  // (เดิมส่งทั้งก้อนทุกครั้งที่สแกน → ยิ่งขายนานยิ่งช้า จนสแกนบาร์โค้ดค้าง 2-3 วินาที)
+  const savedRef = useRef<{ data: Partial<AppData>; txById: Map<string, Transaction> }>({ data: {}, txById: new Map() });
 
   // Get setters from new contexts
   const { setProducts, products, updateProductStock } = useProducts();
@@ -52,6 +55,12 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
               typeof a === 'number' ? { cost: a, profit: 0 } : (a as { cost: number; profit: number })
             );
             setPosSettings(mergedPos);
+            const loadedTx: Transaction[] = savedData.transactions || [];
+            savedRef.current = {
+              data: { products: savedData.products || [], users: savedData.users || [] },
+              txById: new Map(loadedTx.map(t => [t.id, t])),
+            };
+            if (savedData.transactions) savedRef.current.data.transactions = savedData.transactions;
           }
         } catch (error) {
           // โหลดไม่สำเร็จ → ห้ามเปิดการบันทึกอัตโนมัติ ไม่งั้นข้อมูลว่างในหน้าจอจะไปลบข้อมูลจริงในฐานข้อมูล
@@ -73,16 +82,43 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   const latestDataRef = useRef<AppData | null>(null);
   latestDataRef.current = { products, transactions, users, receiptSettings, customerDisplaySettings, soundSettings, posSettings };
 
+  // บันทึกเฉพาะส่วนที่เปลี่ยนจากครั้งก่อน (เทียบด้วย reference — state ของ React เปลี่ยน reference เมื่อแก้ไขเสมอ)
+  const saveChanges = useCallback(async (data: AppData) => {
+    const prev = savedRef.current;
+    const payload: Partial<AppData> = {};
+    if (data.products !== prev.data.products) payload.products = data.products;
+    if (data.users !== prev.data.users) payload.users = data.users;
+    if (data.transactions !== prev.data.transactions) {
+      const changedTx = data.transactions.filter(t => prev.txById.get(t.id) !== t);
+      if (changedTx.length) payload.transactions = changedTx; // บิลไม่เคยถูกลบ (แค่ยกเลิก) จึงส่งเฉพาะบิลใหม่/ที่แก้ไขได้
+    }
+    for (const k of ['receiptSettings', 'customerDisplaySettings', 'soundSettings', 'posSettings'] as const) {
+      if (data[k] !== prev.data[k]) (payload as Record<string, unknown>)[k] = data[k];
+    }
+    if (Object.keys(payload).length === 0) {
+      prev.data = { ...prev.data, transactions: data.transactions };
+      return;
+    }
+    const result = await window.electronAPI!.writeData(payload);
+    if (result?.success === false) {
+      console.error('[DataContext] Save failed:', result.error);
+      return; // ไม่อัปเดตจุดอ้างอิง → ครั้งหน้าจะส่งส่วนที่ค้างไปใหม่
+    }
+    const txById = prev.txById;
+    if (payload.transactions) for (const t of payload.transactions) txById.set(t.id, t);
+    savedRef.current = { data: { ...prev.data, ...payload, transactions: data.transactions }, txById };
+  }, []);
+
   useEffect(() => {
     window.electronAPI?.onFlushRequest?.(async () => {
       if (!dataLoadedRef.current || isCustomerDisplay() || !latestDataRef.current) return;
       try {
-        await window.electronAPI!.writeData(latestDataRef.current);
+        await saveChanges(latestDataRef.current);
       } catch (error) {
         console.error('[DataContext] Error flushing data:', error);
       }
     });
-  }, []);
+  }, [saveChanges]);
 
   // Save data back to file
   useEffect(() => {
@@ -94,14 +130,14 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
 
     const saveTimer = setTimeout(async () => {
       try {
-        await window.electronAPI!.writeData(appDataToSave);
+        await saveChanges(appDataToSave);
       } catch (error) {
         console.error('[DataContext] Error saving data:', error);
       }
     }, 1500); // Increased debounce time slightly
 
     return () => clearTimeout(saveTimer);
-  }, [products, transactions, users, receiptSettings, customerDisplaySettings, soundSettings, posSettings]);
+  }, [products, transactions, users, receiptSettings, customerDisplaySettings, soundSettings, posSettings, saveChanges]);
 
   const addTransaction = useCallback((transactionData: Omit<Transaction, 'id' | 'date'>): string | null => {
     if (!transactionData?.items?.length || !transactionData.cashierId) return null;
