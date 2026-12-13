@@ -8,7 +8,14 @@
 > วิธีด้านล่าง (`npm run release` บนเครื่องตัวเอง) ยังใช้ได้เหมือนเดิม
 
 ระบบอัปเดตอัตโนมัติของแอปใช้ **electron-updater** ดึงไฟล์จาก **GitHub Releases**
-ของ repo `lottelotte2000/Pos` (เป็น public จึงไม่ต้องใช้ token ในฝั่งแอปลูกค้า)
+ของ repo **`lottelotte2000/pos-releases`** (public, มีแค่ไฟล์ติดตั้ง — ซอร์สโค้ดใน `Pos` เป็น private ได้)
+
+> ⚠️ **repo `pos-releases` ต้องเป็น Public เสมอ** ไม่งั้นแอปลูกค้าจะเจอ 404 และอัปเดตไม่ได้
+>
+> **ตั้งครั้งเดียวสำหรับ GitHub Actions:** สร้าง secret ชื่อ `RELEASES_TOKEN` ใน repo `Pos`
+> (Settings → Secrets and variables → Actions) เป็น Fine-grained token ที่มีสิทธิ์
+> *Contents: Read and write* บน repo `pos-releases` — workflow จะอัปไฟล์ขึ้นทั้ง `pos-releases` และ `Pos`
+> (ฝั่ง `Pos` ไว้ให้เครื่องที่ยังเป็น v1.2.13 หรือเก่ากว่า ซึ่งยังหาอัปเดตจาก `Pos`)
 
 ---
 
