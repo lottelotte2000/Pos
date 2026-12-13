@@ -75,7 +75,8 @@
       "package.json"
     ],
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "artifactName": "POS-System-Setup-${version}.${ext}"
     },
     "mac": {
       "target": "dmg"
