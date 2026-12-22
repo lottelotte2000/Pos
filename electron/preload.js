@@ -3,7 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('electronAPI', {
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   readData: () => ipcRenderer.invoke('read-data'),
-  writeData: (data) => ipcRenderer.invoke('write-data', data),
+  // บันทึกเฉพาะส่วนที่เปลี่ยนทันที (transaction เดียว)
+  applyChanges: (changes) => ipcRenderer.invoke('apply-changes', changes),
 
   // --- 🚀 CHANGE START ---
   getSetupStatus: () => ipcRenderer.invoke('get-setup-status'),
@@ -13,6 +14,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   loginUser: (username, password) => ipcRenderer.invoke('login-user', { username, password }),
   createUser: (userData) => ipcRenderer.invoke('create-user', userData),
   updateUser: (id, data) => ipcRenderer.invoke('update-user', { id, data }),
+  deleteUser: (id) => ipcRenderer.invoke('delete-user', id),
 
   selectBackupPath: () => ipcRenderer.invoke('select-backup-path'),
   getBackupPath: () => ipcRenderer.invoke('get-backup-path'),

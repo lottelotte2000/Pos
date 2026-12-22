@@ -79,6 +79,8 @@ export function initDb(userDataPath, legacyJsonPath) {
 
   db = new Database(dbFilePath);
   db.pragma('journal_mode = WAL');
+  // FULL = รอให้ข้อมูลลงดิสก์จริงทุกครั้งที่บันทึก (ไฟดับกะทันหันก็ไม่หายบิลที่บันทึกแล้ว)
+  db.pragma('synchronous = FULL');
   db.exec(`
     CREATE TABLE IF NOT EXISTS products(
       id TEXT PRIMARY KEY, barcode TEXT, name TEXT, description TEXT,
@@ -157,6 +159,44 @@ export function saveAppData(data) {
   });
   try { run(data); return { success: true }; }
   catch (e) { console.error('[db] saveAppData error:', e); return { success: false, error: e.message }; }
+}
+
+// บันทึก "ส่วนที่เปลี่ยน" ทั้งก้อนใน transaction เดียว (สำเร็จทั้งหมดหรือไม่บันทึกเลย)
+// หน้าจอเรียกทันทีทุกครั้งที่ข้อมูลเปลี่ยน — ไม่มีการรอ (debounce) แบบเดิม
+//   productsUpsert / productIdsDelete / transactionsUpsert / settings { key: value }
+export function applyChanges(c = {}) {
+  const run = db.transaction((ch) => {
+    for (const p of ch.productsUpsert || []) stmt.upProduct.run(normProduct(p));
+    for (const id of ch.productIdsDelete || []) stmt.delProduct.run(id);
+    for (const t of ch.transactionsUpsert || []) stmt.upTx.run(normTx(t));
+    for (const [k, v] of Object.entries(ch.settings || {})) {
+      if (!SETTING_KEYS.includes(k)) throw new Error(`unknown setting: ${k}`);
+      if (v !== undefined) stmt.upSetting.run(k, JSON.stringify(v));
+    }
+  });
+  try { run(c); return { success: true }; }
+  catch (e) { console.error('[db] applyChanges error:', e); return { success: false, error: e.message }; }
+}
+
+// --- ผู้ใช้: แก้ทีละคน (รหัสผ่านถูก hash ที่ main ก่อนส่งมา) ---
+export function saveUser(user) {
+  try { stmt.upUser.run(normUser(user)); return { success: true }; }
+  catch (e) { console.error('[db] saveUser error:', e); return { success: false, error: e.message }; }
+}
+// ลบผู้ใช้ — ไม่ยอมลบผู้ดูแลระบบคนสุดท้าย (ไม่งั้นจะไม่มีใครเข้าตั้งค่าได้)
+export function deleteUser(id) {
+  const run = db.transaction((uid) => {
+    const u = db.prepare('SELECT role FROM users WHERE id=?').get(uid);
+    if (!u) return { success: true };
+    if (u.role === 'admin') {
+      const admins = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role='admin'").get().n;
+      if (admins <= 1) return { success: false, error: 'ต้องมีผู้ดูแลระบบอย่างน้อย 1 คน' };
+    }
+    stmt.delUser.run(uid);
+    return { success: true };
+  });
+  try { return run(id); }
+  catch (e) { console.error('[db] deleteUser error:', e); return { success: false, error: e.message }; }
 }
 
 // Full replace (used by migration & restoring from a .json backup)

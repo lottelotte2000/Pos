@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import fs from 'fs';
 import electronUpdater from 'electron-updater';
 import bcrypt from 'bcrypt';
-import { initDb, getAppData, saveAppData, importJson, backupTo, restoreFromDb, closeDb, quickCheck, countProducts, getUsers } from './db.js';
+import { initDb, getAppData, saveAppData, importJson, backupTo, restoreFromDb, closeDb, quickCheck, countProducts, getUsers, applyChanges, saveUser, deleteUser } from './db.js';
 
 const { autoUpdater } = electronUpdater;
 const SALT_ROUNDS = 10;
@@ -257,15 +257,15 @@ function createCustomerDisplay() {
 // ความปลอดภัย: ไม่สร้าง default admin/admin123 อีกต่อไป
 // ถ้าไม่มีผู้ใช้ในระบบ → บังคับให้เข้าหน้า Setup เพื่อสร้างผู้ดูแลระบบด้วยรหัสผ่านที่ผู้ใช้ตั้งเอง
 async function ensureDefaultAdmin() {
-  let data;
+  let users;
   try {
-    data = readDataFile();
+    users = getUsers();
   } catch (error) {
     // อ่านฐานข้อมูลไม่ได้ → อย่าสรุปว่า "ไม่มีผู้ใช้" (จะพาไปหน้า Setup ที่สร้างข้อมูลใหม่ทับ)
     console.error('ensureDefaultAdmin: cannot read database:', error);
     return;
   }
-  if (!data.users || data.users.length === 0) {
+  if (!users || users.length === 0) {
     console.log("No users found → forcing first-time setup wizard.");
     const settings = readSettings();
     if (settings.isSetupComplete) {
@@ -391,18 +391,18 @@ ipcMain.handle('read-data', async () => {
   return data;
 });
 
-ipcMain.handle('write-data', async (event, dataFromFrontend) => {
+// บันทึกการเปลี่ยนแปลงทันที (หน้าจอส่งมาเฉพาะส่วนที่เปลี่ยน) — ทั้งก้อนเป็น transaction เดียว
+ipcMain.handle('apply-changes', async (event, changes) => {
   if (dataReplaced) {
     return { success: false, error: 'ข้อมูลถูกกู้คืนแล้ว รอรีสตาร์ทโปรแกรม' };
   }
-  // หมายเหตุประสิทธิภาพ: หน้าจอส่งมาเฉพาะส่วนที่เปลี่ยน (เช่น ไม่ส่งประวัติการขายทั้งหมดทุกครั้ง)
-  // และที่นี่อ่านเฉพาะข้อมูลที่จำเป็น — ห้ามโหลดฐานข้อมูลทั้งก้อน ไม่งั้นยิ่งขายนานยิ่งช้า (โปรแกรมค้างตอนสแกน)
+  if (!changes || typeof changes !== 'object') return { success: false, error: 'ข้อมูลไม่ถูกต้อง' };
 
-  // ตาข่ายนิรภัย: ถ้าการบันทึกครั้งนี้จะลบสินค้าเกินครึ่ง ให้สำรองข้อมูลไว้ก่อนเสมอ (กู้คืนได้ถ้าเป็นความผิดพลาด)
-  if (Array.isArray(dataFromFrontend.products)) {
+  // ตาข่ายนิรภัย: ถ้าครั้งนี้จะลบสินค้าเกินครึ่ง (ร้านที่มีสินค้า 10 รายการขึ้นไป) ให้สำรองข้อมูลไว้ก่อนเสมอ
+  const toDelete = Array.isArray(changes.productIdsDelete) ? changes.productIdsDelete.length : 0;
+  if (toDelete > 0) {
     const before = countProducts();
-    const after = dataFromFrontend.products.length;
-    if (before >= 10 && after < before / 2) {
+    if (before >= 10 && toDelete > before / 2) {
       try {
         createBackup('before-large-delete-', { keep: 10 });
       } catch (error) {
@@ -411,42 +411,16 @@ ipcMain.handle('write-data', async (event, dataFromFrontend) => {
       }
     }
   }
+  return applyChanges(changes);
+});
 
-  // Protect admin user: Ensure 'admin' user from the database is preserved if missing in frontend data
-  if (dataFromFrontend.users) {
-    const currentUsers = getUsers();
-    const adminUser = currentUsers.find(u => u.username.toLowerCase() === 'admin');
-    if (adminUser) {
-      const frontendAdmin = dataFromFrontend.users.find(u => u.username.toLowerCase() === 'admin');
-      if (!frontendAdmin) {
-        // Admin missing in frontend data? Restore it!
-        dataFromFrontend.users.push(adminUser);
-      } else {
-        // Admin exists, but ensure ID/Password remains if frontend didn't send full data (though frontend sends full user objects usually)
-        // Frontend sends users without passwords usually.
-        // We need to merge passwords back.
-      }
-    }
-
-    // Merge passwords back, because frontend doesn't have them
-    dataFromFrontend.users = dataFromFrontend.users.map(feUser => {
-      const originalUser = currentUsers.find(u => u.id === feUser.id || u.username === feUser.username);
-      if (originalUser) {
-        return { ...feUser, password: originalUser.password };
-      }
-      // ผู้ใช้ใหม่ต้องสร้างผ่าน create-user (ซึ่ง hash ให้) เท่านั้น — ห้ามเก็บรหัสผ่านที่ไม่ใช่ bcrypt hash ลงไฟล์
-      const { password, ...rest } = feUser;
-      return typeof password === 'string' && /^\$2[aby]\$/.test(password) ? feUser : rest;
-    });
-  }
-
-  // บันทึกเฉพาะส่วนที่ส่งมา — ส่วนที่ไม่ได้ส่งมาจะไม่ถูกแตะ (saveAppData ข้ามคีย์ที่ไม่มี)
-  return writeDataFile(dataFromFrontend);
+ipcMain.handle('delete-user', async (event, id) => {
+  if (dataReplaced) return { success: false, error: 'ข้อมูลถูกกู้คืนแล้ว รอรีสตาร์ทโปรแกรม' };
+  return deleteUser(id);
 });
 
 ipcMain.handle('login-user', async (event, { username, password }) => {
-  const data = readDataFile();
-  const user = data.users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  const user = getUsers().find(u => u.username.toLowerCase() === username.toLowerCase());
 
   if (!user || !user.password) {
     console.log(`Login failed: User '${username}' not found or has no password hash.`);
@@ -480,8 +454,7 @@ ipcMain.handle('create-user', async (event, userData) => {
     return { success: false, message: 'ไม่สามารถใช้งาน user admin ได้' };
   }
 
-  const data = readDataFile();
-  if (data.users.some(u => u.username.toLowerCase() === userData.username.toLowerCase())) {
+  if (getUsers().some(u => u.username.toLowerCase() === userData.username.toLowerCase())) {
     return { success: false, message: 'Username already exists.' };
   }
   const hashedPassword = await bcrypt.hash(userData.password, SALT_ROUNDS);
@@ -491,8 +464,7 @@ ipcMain.handle('create-user', async (event, userData) => {
     createdAt: new Date().toISOString(),
     password: hashedPassword,
   };
-  data.users.push(newUser);
-  const writeResult = writeDataFile(data);
+  const writeResult = saveUser(newUser);
 
   if (writeResult.success) {
     const { password, ...userWithoutPassword } = newUser;
@@ -508,9 +480,9 @@ ipcMain.handle('update-user', async (event, { id, data }) => {
     return { success: false, message: 'Missing update data.' };
   }
 
-  const appData = readDataFile();
-  const userIndex = appData.users.findIndex(u => u.id === id);
-  if (userIndex === -1) {
+  const allUsers = getUsers();
+  const existing = allUsers.find(u => u.id === id);
+  if (!existing) {
     return { success: false, message: 'User not found.' };
   }
 
@@ -520,11 +492,15 @@ ipcMain.handle('update-user', async (event, { id, data }) => {
   }
 
   // Prevent duplicate username (excluding self)
-  if (data.username && appData.users.some(u => u.id !== id && u.username.toLowerCase() === data.username.toLowerCase())) {
+  if (data.username && allUsers.some(u => u.id !== id && u.username.toLowerCase() === data.username.toLowerCase())) {
     return { success: false, message: 'Username already exists.' };
   }
 
-  const existing = appData.users[userIndex];
+  // ห้ามลดสิทธิ์ผู้ดูแลระบบคนสุดท้าย
+  if (data.role && data.role !== 'admin' && existing.role === 'admin'
+      && allUsers.filter(u => u.role === 'admin').length <= 1) {
+    return { success: false, message: 'ต้องมีผู้ดูแลระบบอย่างน้อย 1 คน ไม่สามารถเปลี่ยนบทบาทได้' };
+  }
   const updated = { ...existing };
   if (data.username) updated.username = data.username;
   if (data.role) updated.role = data.role;
@@ -533,8 +509,7 @@ ipcMain.handle('update-user', async (event, { id, data }) => {
   }
   updated.updatedAt = new Date().toISOString();
 
-  appData.users[userIndex] = updated;
-  const writeResult = writeDataFile(appData);
+  const writeResult = saveUser(updated);
   if (!writeResult.success) {
     return { success: false, message: 'Failed to save user.' };
   }

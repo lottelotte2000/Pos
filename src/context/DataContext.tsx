@@ -1,5 +1,6 @@
 import { createContext, useState, useContext, ReactNode, useEffect, useRef, useCallback } from 'react';
-import { Transaction, AppData, User } from '../types';
+import { Transaction, User } from '../types';
+import { createSyncer, SyncData } from '../lib/changeset';
 import { useProducts } from './ProductContext';
 import { useSettings, INITIAL_SOUND_SETTINGS, INITIAL_POS_SETTINGS } from './SettingsContext';
 
@@ -26,9 +27,6 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
   const [users, setUsersState] = useState<User[]>([]);
   const [isDataLoaded, setIsDataLoaded] = useState<boolean>(false);
   const dataLoadedRef = useRef(false);
-  // สิ่งที่บันทึกลงฐานข้อมูลแล้วล่าสุด — ใช้เทียบหาเฉพาะส่วนที่เปลี่ยน จะได้ไม่ต้องส่งประวัติการขายทั้งหมดทุกครั้ง
-  // (เดิมส่งทั้งก้อนทุกครั้งที่สแกน → ยิ่งขายนานยิ่งช้า จนสแกนบาร์โค้ดค้าง 2-3 วินาที)
-  const savedRef = useRef<{ data: Partial<AppData>; txById: Map<string, Transaction> }>({ data: {}, txById: new Map() });
 
   // Get setters from new contexts
   const { setProducts, products, updateProductStock } = useProducts();
@@ -55,12 +53,16 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
               typeof a === 'number' ? { cost: a, profit: 0 } : (a as { cost: number; profit: number })
             );
             setPosSettings(mergedPos);
-            const loadedTx: Transaction[] = savedData.transactions || [];
-            savedRef.current = {
-              data: { products: savedData.products || [], users: savedData.users || [] },
-              txById: new Map(loadedTx.map(t => [t.id, t])),
-            };
-            if (savedData.transactions) savedRef.current.data.transactions = savedData.transactions;
+            // จุดอ้างอิง "สิ่งที่อยู่ในฐานข้อมูลแล้ว" — ใช้ object ชุดเดียวกับที่ใส่ใน state
+            // (ค่าตั้งค่าที่ถูก merge กับค่าเริ่มต้นจะต่างจากในฐานข้อมูล → ถูกบันทึกครั้งเดียวหลังโหลด ซึ่งไม่เป็นไร)
+            pendingInitRef.current = {
+              products: savedData.products || [],
+              transactions: savedData.transactions || [],
+              receiptSettings: savedData.receiptSettings,
+              customerDisplaySettings: savedData.customerDisplaySettings,
+              soundSettings: savedData.soundSettings,
+              posSettings: savedData.posSettings,
+            } as SyncData;
           }
         } catch (error) {
           // โหลดไม่สำเร็จ → ห้ามเปิดการบันทึกอัตโนมัติ ไม่งั้นข้อมูลว่างในหน้าจอจะไปลบข้อมูลจริงในฐานข้อมูล
@@ -78,66 +80,54 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
 
   const isCustomerDisplay = () => window.location.hash.startsWith('#/customer-display');
 
-  // เก็บข้อมูลล่าสุดไว้ให้ flush ใช้ (ตอนปิดโปรแกรม/ก่อนอัปเดต บันทึกทันทีไม่ต้องรอ debounce)
-  const latestDataRef = useRef<AppData | null>(null);
-  latestDataRef.current = { products, transactions, users, receiptSettings, customerDisplaySettings, soundSettings, posSettings };
+  // ข้อมูลล่าสุดของหน้าจอ (ตัวบันทึกอ่านจากที่นี่ตอนกำลังจะบันทึก)
+  const latestDataRef = useRef<SyncData | null>(null);
+  latestDataRef.current = { products, transactions, receiptSettings, customerDisplaySettings, soundSettings, posSettings } as SyncData;
+  const pendingInitRef = useRef<SyncData | null>(null);
+  const lastErrorAlertRef = useRef(0);
 
-  // บันทึกเฉพาะส่วนที่เปลี่ยนจากครั้งก่อน (เทียบด้วย reference — state ของ React เปลี่ยน reference เมื่อแก้ไขเสมอ)
-  const saveChanges = useCallback(async (data: AppData) => {
-    const prev = savedRef.current;
-    const payload: Partial<AppData> = {};
-    if (data.products !== prev.data.products) payload.products = data.products;
-    if (data.users !== prev.data.users) payload.users = data.users;
-    if (data.transactions !== prev.data.transactions) {
-      const changedTx = data.transactions.filter(t => prev.txById.get(t.id) !== t);
-      if (changedTx.length) payload.transactions = changedTx; // บิลไม่เคยถูกลบ (แค่ยกเลิก) จึงส่งเฉพาะบิลใหม่/ที่แก้ไขได้
-    }
-    for (const k of ['receiptSettings', 'customerDisplaySettings', 'soundSettings', 'posSettings'] as const) {
-      if (data[k] !== prev.data[k]) (payload as Record<string, unknown>)[k] = data[k];
-    }
-    if (Object.keys(payload).length === 0) {
-      prev.data = { ...prev.data, transactions: data.transactions };
-      return;
-    }
-    const result = await window.electronAPI!.writeData(payload);
-    if (result?.success === false) {
-      console.error('[DataContext] Save failed:', result.error);
-      return; // ไม่อัปเดตจุดอ้างอิง → ครั้งหน้าจะส่งส่วนที่ค้างไปใหม่
-    }
-    const txById = prev.txById;
-    if (payload.transactions) for (const t of payload.transactions) txById.set(t.id, t);
-    savedRef.current = { data: { ...prev.data, ...payload, transactions: data.transactions }, txById };
-  }, []);
+  // ตัวบันทึกทันที: ทุกครั้งที่ข้อมูลเปลี่ยน → บันทึกเฉพาะส่วนที่เปลี่ยนลงฐานข้อมูลทันที (ไม่มีการรอ)
+  // ไฟดับ/โปรแกรมค้างหลังกดขาย บิลก็ไม่หาย เพราะบันทึกไปแล้วตั้งแต่ตอนกด
+  const syncerRef = useRef<ReturnType<typeof createSyncer> | null>(null);
+  if (!syncerRef.current) {
+    syncerRef.current = createSyncer({
+      getData: () => latestDataRef.current as SyncData,
+      apply: (changes) => window.electronAPI!.applyChanges(changes),
+      onError: (message) => {
+        console.error('[DataContext] Save failed:', message);
+        // แจ้งเตือนไม่เกินทุก 2 นาที (ระบบลองบันทึกใหม่ให้เองอัตโนมัติ)
+        const nowTs = Date.now();
+        if (nowTs - lastErrorAlertRef.current > 120000) {
+          lastErrorAlertRef.current = nowTs;
+          alert(`บันทึกข้อมูลไม่สำเร็จ: ${message}\nระบบจะลองบันทึกใหม่อัตโนมัติ — อย่าเพิ่งปิดโปรแกรม`);
+        }
+      },
+    });
+  }
 
+  // เริ่มบันทึกได้หลังโหลดข้อมูลสำเร็จ และ state ถูกใส่ครบแล้วเท่านั้น
+  // จอลูกค้าเป็นหน้าต่างแสดงผลอย่างเดียว — ไม่บันทึกเด็ดขาด
+  useEffect(() => {
+    if (!isDataLoaded || !dataLoadedRef.current || !window.electronAPI || isCustomerDisplay()) return;
+    const syncer = syncerRef.current!;
+    if (!syncer.isReady() && pendingInitRef.current) {
+      syncer.init(pendingInitRef.current);
+      pendingInitRef.current = null;
+    }
+    syncer.sync();
+  }, [isDataLoaded, products, transactions, receiptSettings, customerDisplaySettings, soundSettings, posSettings]);
+
+  // ตอนปิดโปรแกรม/ก่อนอัปเดต: รอจนบันทึกครบ
   useEffect(() => {
     window.electronAPI?.onFlushRequest?.(async () => {
-      if (!dataLoadedRef.current || isCustomerDisplay() || !latestDataRef.current) return;
+      if (isCustomerDisplay()) return;
       try {
-        await saveChanges(latestDataRef.current);
+        await syncerRef.current?.flush();
       } catch (error) {
         console.error('[DataContext] Error flushing data:', error);
       }
     });
-  }, [saveChanges]);
-
-  // Save data back to file
-  useEffect(() => {
-    if (!dataLoadedRef.current || !window.electronAPI) return;
-    // จอลูกค้าเป็นหน้าต่างแสดงผลอย่างเดียว — ห้ามบันทึก ไม่งั้นจะเขียนทับข้อมูลล่าสุดของหน้าต่างหลัก (เช่นบิลที่เพิ่งขาย) ด้วยข้อมูลเก่า
-    if (isCustomerDisplay()) return;
-
-    const appDataToSave: AppData = { products, transactions, users, receiptSettings, customerDisplaySettings, soundSettings, posSettings };
-
-    const saveTimer = setTimeout(async () => {
-      try {
-        await saveChanges(appDataToSave);
-      } catch (error) {
-        console.error('[DataContext] Error saving data:', error);
-      }
-    }, 1500); // Increased debounce time slightly
-
-    return () => clearTimeout(saveTimer);
-  }, [products, transactions, users, receiptSettings, customerDisplaySettings, soundSettings, posSettings, saveChanges]);
+  }, []);
 
   const addTransaction = useCallback((transactionData: Omit<Transaction, 'id' | 'date'>): string | null => {
     if (!transactionData?.items?.length || !transactionData.cashierId) return null;
@@ -206,9 +196,15 @@ export const DataProvider = ({ children }: { children: ReactNode }) => {
       }
     }
 
-    let found = false;
-    setUsersState(prev => { const newUsers = prev.filter(u => u.id !== id); if (newUsers.length < prev.length) found = true; return newUsers; });
-    return found;
+    // ลบในฐานข้อมูลทันที (main ตรวจซ้ำว่าไม่ใช่ผู้ดูแลระบบคนสุดท้าย)
+    window.electronAPI?.deleteUser?.(id).then((res) => {
+      if (res && !res.success) {
+        alert(`ลบผู้ใช้ไม่สำเร็จ: ${res.error || ''}`);
+        setUsersState(prev => (prev.some(u => u.id === id) ? prev : [...prev, userToDelete]));
+      }
+    });
+    setUsersState(prev => prev.filter(u => u.id !== id));
+    return true;
   }, [users]);
 
   const findUserByUsername = useCallback((username: string): User | undefined => users.find(u => u.username.toLowerCase() === username.toLowerCase()), [users]);
