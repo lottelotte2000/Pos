@@ -1,0 +1,41 @@
+# ตรวจโค้ดและรันชุดทดสอบทุกครั้งที่เปิด/อัปเดต PR และเมื่อ merge เข้า main
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      # better-sqlite3 สำหรับ Electron + ตัว Electron เอง (ใช้รันชุดทดสอบฐานข้อมูล)
+      - name: Fetch native modules and Electron
+        run: |
+          node scripts/rebuild-native.cjs
+          node node_modules/electron/install.js
+
+      - name: Typecheck
+        run: npx tsc -p tsconfig.app.json --noEmit
+
+      - name: Lint
+        run: npx eslint .
+
+      - name: Tests
+        run: |
+          npm test
+          npm run test:db

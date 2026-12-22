@@ -43,6 +43,14 @@ jobs:
       - name: Typecheck
         run: npx tsc -p tsconfig.app.json --noEmit
 
+      # ชุดทดสอบระบบบันทึกข้อมูล — ไม่ผ่าน = ไม่ปล่อยเวอร์ชัน (กันบั๊กข้อมูลหายกลับมา)
+      - name: Tests
+        shell: bash
+        run: |
+          npm test
+          node node_modules/electron/install.js
+          npm run test:db
+
       # build อย่างเดียว (ไม่ให้ electron-builder อัปเอง) แล้วอัปเองในขั้นถัดไป — เพื่อปล่อยได้ 2 ที่:
       #  1) lottelotte2000/pos-releases (public) = ที่โปรแกรมลูกค้าตั้งแต่ v1.2.14 ขึ้นไปใช้หาอัปเดต
       #  2) repo นี้ (Pos) = ให้เครื่องลูกค้าเวอร์ชันเก่า (≤ v1.2.13) ที่ยังหาอัปเดตจากที่นี่ข้ามมาได้

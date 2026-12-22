@@ -1,11 +1,13 @@
 /// <reference types="vite/client" />
 import { AppData, User } from './types';
+import type { ChangeSet } from './lib/changeset';
 
 declare global {
     interface IElectronAPI {
         getAppVersion: () => Promise<string>;
         readData: () => Promise<AppData | null>;
-        writeData: (data: Partial<AppData>) => Promise<{ success: boolean; error?: string }>;
+        applyChanges: (changes: ChangeSet) => Promise<{ success: boolean; error?: string }>;
+        deleteUser: (id: string) => Promise<{ success: boolean; error?: string }>;
         getSetupStatus: () => Promise<{ isSetupComplete: boolean }>;
         completeSetup: (setupData: unknown) => Promise<{ success: boolean; error?: string }>;
         loginUser: (username: string, password: string) => Promise<{ success: boolean; user?: User; message?: string }>;
